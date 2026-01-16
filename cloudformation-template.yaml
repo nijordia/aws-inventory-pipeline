@@ -1,0 +1,291 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AWS Inventory Alert Pipeline - Serverless solution that monitors inventory levels
+  and sends email alerts when stock falls below minimum thresholds.
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+  BucketNamePrefix:
+    Type: String
+    Description: Prefix for the S3 bucket name (will be appended with account ID for uniqueness)
+    Default: inventory-alerts
+    AllowedPattern: ^[a-z0-9][a-z0-9-]*[a-z0-9]$
+    ConstraintDescription: Bucket name prefix must contain only lowercase letters, numbers, and hyphens
+
+  AlertEmail:
+    Type: String
+    Description: Email address to receive low stock alerts
+    AllowedPattern: ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$
+    ConstraintDescription: Must be a valid email address
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # SNS Topic for Alerts
+  # ---------------------------------------------------------------------------
+  InventoryAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${BucketNamePrefix}-low-stock-alerts'
+      DisplayName: Inventory Low Stock Alerts
+
+  # SNS Email Subscription
+  InventoryAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref InventoryAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------------------------------------------------------------------------
+  # IAM Role for Lambda (Least Privilege)
+  # ---------------------------------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${BucketNamePrefix}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        # CloudWatch Logs - for Lambda logging
+        - PolicyName: CloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${BucketNamePrefix}-inventory-checker:*'
+        # S3 Read - only GetObject on the specific bucket
+        - PolicyName: S3ReadPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}/*'
+        # SNS Publish - only to our specific topic
+        - PolicyName: SNSPublishPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref InventoryAlertTopic
+
+  # ---------------------------------------------------------------------------
+  # Lambda Function
+  # ---------------------------------------------------------------------------
+  InventoryCheckerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${BucketNamePrefix}-inventory-checker'
+      Description: Checks inventory CSV files for low stock and sends SNS alerts
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref InventoryAlertTopic
+      Code:
+        ZipFile: |
+          import json
+          import csv
+          import os
+          import boto3
+          from io import StringIO
+          from urllib.parse import unquote_plus
+
+          s3_client = boto3.client('s3')
+          sns_client = boto3.client('sns')
+
+          def lambda_handler(event, context):
+              """
+              Lambda handler triggered by S3 upload events.
+              Reads CSV, checks for low stock items, and sends SNS alert if needed.
+              """
+              print(f"Received event: {json.dumps(event)}")
+
+              sns_topic_arn = os.environ['SNS_TOPIC_ARN']
+
+              try:
+                  # Extract bucket and key from S3 event
+                  record = event['Records'][0]
+                  bucket = record['s3']['bucket']['name']
+                  key = unquote_plus(record['s3']['object']['key'])
+
+                  print(f"Processing file: s3://{bucket}/{key}")
+
+                  # Skip non-CSV files
+                  if not key.lower().endswith('.csv'):
+                      print(f"Skipping non-CSV file: {key}")
+                      return {'statusCode': 200, 'body': 'Skipped non-CSV file'}
+
+                  # Download and read CSV from S3
+                  response = s3_client.get_object(Bucket=bucket, Key=key)
+                  csv_content = response['Body'].read().decode('utf-8')
+
+                  # Parse CSV and find low stock items
+                  low_stock_items = []
+                  reader = csv.DictReader(StringIO(csv_content))
+
+                  # Validate required columns
+                  required_columns = {'product', 'current_stock', 'min_stock'}
+                  if not required_columns.issubset(set(reader.fieldnames or [])):
+                      error_msg = f"CSV missing required columns. Expected: {required_columns}, Found: {reader.fieldnames}"
+                      print(error_msg)
+                      raise ValueError(error_msg)
+
+                  for row_num, row in enumerate(reader, start=2):
+                      try:
+                          product = row['product'].strip()
+                          current_stock = int(row['current_stock'])
+                          min_stock = int(row['min_stock'])
+
+                          if current_stock < min_stock:
+                              low_stock_items.append({
+                                  'product': product,
+                                  'current_stock': current_stock,
+                                  'min_stock': min_stock,
+                                  'shortage': min_stock - current_stock
+                              })
+                      except (ValueError, KeyError) as e:
+                          print(f"Warning: Skipping invalid row {row_num}: {row} - Error: {e}")
+                          continue
+
+                  print(f"Found {len(low_stock_items)} low stock items")
+
+                  # Send alert if low stock items found
+                  if low_stock_items:
+                      message = format_alert_message(low_stock_items, key)
+
+                      sns_client.publish(
+                          TopicArn=sns_topic_arn,
+                          Subject='⚠️ Low Stock Alert - Immediate Attention Required',
+                          Message=message
+                      )
+                      print(f"Alert sent for {len(low_stock_items)} items")
+
+                      return {
+                          'statusCode': 200,
+                          'body': f'Alert sent for {len(low_stock_items)} low stock items'
+                      }
+                  else:
+                      print("All stock levels OK - no alert needed")
+                      return {
+                          'statusCode': 200,
+                          'body': 'All stock levels OK'
+                      }
+
+              except Exception as e:
+                  print(f"Error processing inventory: {str(e)}")
+                  raise
+
+
+          def format_alert_message(low_stock_items, filename):
+              """Format a human-readable alert message."""
+              message_lines = [
+                  "LOW STOCK ALERT",
+                  "=" * 50,
+                  f"Source File: {filename}",
+                  f"Items Below Minimum Stock: {len(low_stock_items)}",
+                  "",
+                  "ITEMS REQUIRING ATTENTION:",
+                  "-" * 50,
+              ]
+
+              for item in low_stock_items:
+                  message_lines.append(
+                      f"• {item['product']}\n"
+                      f"  Current Stock: {item['current_stock']}\n"
+                      f"  Minimum Stock: {item['min_stock']}\n"
+                      f"  Shortage: {item['shortage']} units\n"
+                  )
+
+              message_lines.extend([
+                  "-" * 50,
+                  "Please restock these items as soon as possible.",
+                  "",
+                  "This is an automated alert from AWS Inventory Alert Pipeline."
+              ])
+
+              return "\n".join(message_lines)
+
+  # Lambda permission to allow S3 to invoke it
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref InventoryCheckerFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}'
+
+  # ---------------------------------------------------------------------------
+  # S3 Bucket with Event Notification
+  # ---------------------------------------------------------------------------
+  InventoryBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaInvokePermission
+    Properties:
+      BucketName: !Sub '${BucketNamePrefix}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .csv
+            Function: !GetAtt InventoryCheckerFunction.Arn
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+  BucketName:
+    Description: Name of the S3 bucket for inventory uploads
+    Value: !Ref InventoryBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketName'
+
+  LambdaFunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref InventoryCheckerFunction
+
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt InventoryCheckerFunction.Arn
+
+  SNSTopicArn:
+    Description: ARN of the SNS topic for alerts
+    Value: !Ref InventoryAlertTopic
+
+  UploadCommand:
+    Description: AWS CLI command to upload a test file
+    Value: !Sub 'aws s3 cp example_inventory.csv s3://${InventoryBucket}/inventory.csv'
