@@ -58,7 +58,7 @@ Resources:
             Action: sts:AssumeRole
       Policies:
         # CloudWatch Logs - for Lambda logging
-        - PolicyName: CloudWatchLogsPolicy
+        - PolicyName: CloudWatchLogsPolicy  # Allows logging to CloudWatch
           PolicyDocument:
             Version: '2012-10-17'
             Statement:

@@ -29,6 +29,13 @@ This project demonstrates a simple yet practical serverless architecture on AWS.
 | **AWS CloudFormation** | Infrastructure as Code for deploying all resources |
 | **Python 3.12** | Lambda runtime for processing logic |
 
+## Quick Start
+
+1. Deploy stack (via Console or CLI)
+2. Confirm SNS subscription in your inbox
+3. Upload `example_inventory.csv` to the bucket
+4. Check email for low stock alert
+
 ## Prerequisites
 
 - AWS Account with appropriate permissions
