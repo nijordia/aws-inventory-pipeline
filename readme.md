@@ -111,25 +111,23 @@ Gadget X,100,25
 
 ## Screenshots
 
-### SNS Email Alert
+### 1. CloudFormation Deployment
 
-*Screenshot of low stock email notification*
+Stack successfully deployed with `CREATE_COMPLETE` status, showing all resources provisioned:
 
-![SNS Email Alert](screenshots/sns-email-alert.png)
+![CloudFormation Stack](screenshots/CloudFormation.png)
 
-### Lambda CloudWatch Logs
+### 2. SNS Subscription Confirmation
 
-*Screenshot of Lambda execution logs*
+Email received to confirm subscription to the alert topic:
 
-![Lambda Logs](screenshots/lambda-logs.png)
+![SNS Subscription](screenshots/SNS_suscription.png)
 
-### CloudFormation Stack
+### 3. Low Stock Alert Email
 
-*Screenshot of deployed CloudFormation stack*
+Alert triggered after uploading inventory CSV with items below minimum stock:
 
-![CloudFormation Stack](screenshots/cloudformation-stack.png)
-
-> **Note:** Replace placeholder images with actual screenshots after deployment.
+![Low Stock Alert](screenshots/Email%20_alert.png)
 
 ## Project Structure
 
@@ -143,9 +141,9 @@ aws-inventory-pipeline/
 ├── images/
 │   └── diagram.png                # Architecture diagram
 └── screenshots/                   # Documentation screenshots
-    ├── sns-email-alert.png
-    ├── lambda-logs.png
-    └── cloudformation-stack.png
+    ├── CloudFormation.png
+    ├── SNS_suscription.png
+    └── Email _alert.png
 ```
 
 ## How It Works
